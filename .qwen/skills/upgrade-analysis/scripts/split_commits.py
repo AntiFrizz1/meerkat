@@ -1,32 +1,36 @@
 #!/usr/bin/env python3
 """Нарезка commit-changelog (формат get_commit_changelog.py) на части по N коммитов.
 
-Использование: ./split_commits.py <changelog.md> [--chunk-size 50] [--out-dir DIR]
+Использование: ./split_commits.py <changelog.md> [--index FILE] [--chunk-size 50] [--out-dir DIR]
 
-Режет только по заголовкам верхнего уровня "### " (коммиты), игнорируя строки
-внутри код-блоков; заголовки месяцев "## " отбрасываются (дата есть у каждого
-коммита). Каждая часть — самодостаточный MD со своей шапкой. В stdout — манифест:
+С индексом берёт границы коммитов из сборщика. Без индекса читает прежний
+Markdown-формат и сверяет число коммитов с шапкой, если оно указано.
+Каждая часть — самодостаточный MD со своей шапкой. В stdout — манифест:
 путь части, число коммитов, первый/последний хэш и даты.
 """
 import argparse
+import hashlib
+import json
 import re
 import sys
 from pathlib import Path
 
 META_RE = re.compile(r"^\[([0-9a-f]+)\]\((\S+)\) — (.*), (\d{4}-\d{2}-\d{2})\s*$")
 MONTH_RE = re.compile(r"^## [0-9]{4}-[0-9]{2}\s*$")
-FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+COUNT_RE = re.compile(r"^Коммитов: ([0-9]+)\.", re.M)
 
 
 def split_blocks(text):
     header, blocks, cur, fence = [], [], None, ""
-    for line in text.split("\n"):
-        if not fence and MONTH_RE.fullmatch(line):
-            previous = header if cur is None else cur
-            while previous and not previous[-1].strip():
-                previous.pop()
-            if previous and previous[-1] == "---":
-                previous.pop()
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        previous = header if cur is None else cur
+        if (not fence and MONTH_RE.fullmatch(line)
+                and lines[i - 2:i] == ["---", ""]
+                and lines[i + 1:i + 2] == [""]
+                and lines[i + 2:i + 3] and lines[i + 2].startswith("### ")):
+            del previous[-2:]
             if cur is not None:
                 blocks.append(cur)
                 cur = None
@@ -51,6 +55,28 @@ def split_blocks(text):
     return header, blocks
 
 
+def indexed_blocks(document, index_file):
+    index = json.loads(index_file.read_text(encoding="utf-8"))
+    if hashlib.sha256(document).hexdigest() != index["sha256"]:
+        raise ValueError("индекс не соответствует changelog")
+    text = document.decode("utf-8")
+    spans = index["spans"]
+    if not spans:
+        raise ValueError("индекс не содержит коммитов")
+    header = text[:spans[0][0]].split("\n")
+    blocks = []
+    previous_end = 0
+    for start, end in spans:
+        if not (previous_end <= start < end <= len(text)):
+            raise ValueError("некорректные границы коммита в индексе")
+        block = text[start:end].split("\n")
+        if not block[0].startswith("### ") or block_meta(block) == ("?", "?"):
+            raise ValueError("некорректная запись коммита в индексе")
+        blocks.append(block)
+        previous_end = end
+    return header, blocks
+
+
 def block_meta(block):
     for line in block[1:4]:
         m = META_RE.match(line)
@@ -62,16 +88,26 @@ def block_meta(block):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("changelog")
+    ap.add_argument("--index", type=Path)
     ap.add_argument("--chunk-size", type=int, default=50)
     ap.add_argument("--out-dir")
     a = ap.parse_args()
     if a.chunk_size < 1:
         sys.exit("Ошибка: --chunk-size должен быть >= 1")
     src = Path(a.changelog)
-    text = src.read_text()
-    header, blocks = split_blocks(text)
+    try:
+        if a.index:
+            header, blocks = indexed_blocks(src.read_bytes(), a.index)
+        else:
+            header, blocks = split_blocks(src.read_text(encoding="utf-8"))
+    except (OSError, KeyError, TypeError, ValueError, IndexError) as error:
+        sys.exit(f"Ошибка: {error}")
     if not blocks:
         sys.exit(f"Ошибка: в {src} не найдено ни одного коммита (заголовки '### ')")
+    count = COUNT_RE.search("\n".join(header))
+    if count and int(count[1]) != len(blocks):
+        sys.exit(f"Ошибка: в шапке {count[1]} коммитов, распознано {len(blocks)}. "
+                 "Пересоберите changelog с --split-index и передайте индекс через --index.")
     title = next((l[2:].strip() for l in header if l.startswith("# ")), src.stem)
     out_dir = Path(a.out_dir) if a.out_dir else src.parent
     out_dir.mkdir(parents=True, exist_ok=True)

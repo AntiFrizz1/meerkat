@@ -2,7 +2,7 @@
 """Changelog любого GitHub-репозитория из коммитов: сообщения коммитов после заданного.
 
 Использование: ./get_commit_changelog.py <repo> <base-rev|A..B> [выходной.md]
-               [--output-dir DIR] [--cache-dir DIR] [--branch BRANCH]
+               [--output-dir DIR] [--cache-dir DIR] [--branch BRANCH] [--split-index]
   <repo>: https://github.com/owner/repo, github.com/owner/repo или owner/repo
   <base-rev|A..B>: SHA (полный/короткий), тег или любая ревизия, понятная git;
               либо диапазон A..B (обе границы — ревизии, B включается);
@@ -10,6 +10,7 @@
   --output-dir DIR — каталог результатов (по умолчанию output)
   --cache-dir DIR — каталог клонов (по умолчанию cache)
   --branch BRANCH — ветка сравнения (по умолчанию ветка репозитория по умолчанию)
+  --split-index — сохранить рядом с changelog индекс границ коммитов
 
 Репозиторий клонируется без рабочих файлов и деревьев (--bare --filter=tree:0
 --single-branch) в <cache-dir>/<owner>_<repo>.commits.git; повторные запуски
@@ -18,6 +19,8 @@
 ссылка, автор, дата и полное сообщение. Дата — дата коммиттера (когда коммит
 попал в ветку): авторские даты при ребейзах/мержах могут быть сильно старше.
 """
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -54,6 +57,22 @@ def git_retry(*args, cwd=None, attempts=3):
     raise last
 
 
+def cached_branch(clone):
+    cached = git("config", "--local", "--get", DEFAULT_BRANCH_CONFIG,
+                 cwd=clone, check=False).stdout.strip()
+    head = git("symbolic-ref", "HEAD", cwd=clone, check=False).stdout.strip()
+    head = head.removeprefix("refs/heads/") if head.startswith("refs/heads/") else ""
+    for branch in (cached, head):
+        if branch and local_branch_exists(clone, branch):
+            return branch
+    sys.exit(f"Ошибка: в {clone} нет доступной сохранённой ветки; укажите --branch")
+
+
+def local_branch_exists(clone, branch):
+    return git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}",
+               cwd=clone, check=False).returncode == 0
+
+
 def remote_default_branch(clone):
     try:
         refs = git_retry("ls-remote", "--symref", "origin", "HEAD", cwd=clone).stdout
@@ -64,11 +83,7 @@ def remote_default_branch(clone):
                 return ref.removeprefix(prefix), True
         raise RuntimeError("HEAD origin не указывает на ветку")
     except RuntimeError as e:
-        cached = git("config", "--local", "--get", DEFAULT_BRANCH_CONFIG,
-                     cwd=clone, check=False).stdout.strip()
-        if not cached:
-            sys.exit(f"Ошибка: не удалось определить ветку origin по умолчанию ({e}); "
-                     f"укажите --branch для работы с имеющимся клоном {clone}")
+        cached = cached_branch(clone)
         print(f"Внимание: не удалось определить ветку origin по умолчанию ({e}); "
               f"использую сохранённую ветку {cached}", file=sys.stderr)
         return cached, False
@@ -76,7 +91,7 @@ def remote_default_branch(clone):
 
 def usage():
     sys.exit(f"Использование: {sys.argv[0]} <repo> <base-rev|A..B> [выходной.md] "
-             f"[--output-dir DIR] [--cache-dir DIR] [--branch BRANCH]\n"
+             f"[--output-dir DIR] [--cache-dir DIR] [--branch BRANCH] [--split-index]\n"
              f"  например: {sys.argv[0]} https://github.com/scylladb/seastar "
              f"010e2199ccbbf8412157681a1b1099f61bc8a7cb --output-dir notes")
 
@@ -95,6 +110,7 @@ def parse_repo(raw):
 
 def main():
     opts = {"--output-dir": "output", "--cache-dir": "cache", "--branch": ""}
+    split_index = False
     pos = []
     args = sys.argv[1:]
     i = 0
@@ -109,6 +125,8 @@ def main():
                     sys.exit(f"Нет значения для {a}")
                 opts[key] = args[i + 1]
                 i += 1
+        elif a == "--split-index":
+            split_index = True
         elif a in ("-h", "--help"):
             usage()
         elif a.startswith("-"):
@@ -131,15 +149,21 @@ def main():
     if not shutil.which("git"):
         sys.exit("Ошибка: git не найден в PATH")
 
+    verified_default = False
     if clone.exists():
         print(f"Клон: {clone} (обновляю git fetch)", file=sys.stderr)
         online = True
         if not branch:
             branch, online = remote_default_branch(clone)
+            verified_default = online
         if online:
             try:
                 git_retry("fetch", "origin", f"+refs/heads/{branch}:refs/heads/{branch}", cwd=clone)
             except RuntimeError as e:
+                if verified_default and not local_branch_exists(clone, branch):
+                    branch = cached_branch(clone)
+                    verified_default = False
+                    print(f"Внимание: использую сохранённую ветку {branch}", file=sys.stderr)
                 print(f"Внимание: fetch не удался ({e}); работаю на существующем клоне", file=sys.stderr)
     else:
         print(f"Клон: {url} -> {clone} (без файлов, только коммиты)", file=sys.stderr)
@@ -153,12 +177,12 @@ def main():
             sys.exit(f"Ошибка: не удалось клонировать {url}: {e}")
         if not branch:
             branch = git("symbolic-ref", "--short", "HEAD", cwd=clone).stdout.strip()
+            verified_default = True
 
     branch_ref = f"refs/heads/{branch}"
-    if git("rev-parse", "--verify", "--quiet", branch_ref,
-           cwd=clone, check=False).returncode != 0:
+    if not local_branch_exists(clone, branch):
         sys.exit(f"Ошибка: ветка {branch} не найдена в клоне {clone}")
-    if not opts["--branch"]:
+    if verified_default:
         git("config", "--local", DEFAULT_BRANCH_CONFIG, branch, cwd=clone)
         git("symbolic-ref", "HEAD", branch_ref, cwd=clone)
 
@@ -195,7 +219,7 @@ def main():
             continue
         sha, author, date, msg = rec.split("\x1f", 3)
         subject, _, body = msg.partition("\n")
-        body = rn.demote_headings(body.strip(), top=4) if body.strip() else ""
+        body = rn.demote_headings(body.strip("\n"), top=4, close_fence=True) if body.strip() else ""
         commits.append((sha, author, date, subject.strip(), body))
 
     suffix = f"{base_short}_to_{end_short}" if end_rev else base_short
@@ -212,18 +236,30 @@ def main():
         f"Коммитов: {len(commits)}. Даты: {commits[-1][2]} … {commits[0][2]}.\n"
         f"Источник: https://github.com/{repo}"
     ]
+    size = len(parts[0])
+    spans = []
+    separator = "\n\n---\n\n"
     for month, cs in months.items():
         entries = []
+        month_header = f"## {month}\n\n"
+        size += len(separator) + len(month_header)
         for sha, author, date, subject, body in cs:
             entry = (f"### {subject}\n\n"
                      f"[{sha[:7]}](https://github.com/{repo}/commit/{sha}) — {author}, {date}")
             if body:
                 entry += f"\n\n{body}"
+            spans.append((size, size + len(entry)))
+            size += len(entry) + 2
             entries.append(entry)
-        parts.append(f"## {month}\n\n" + "\n\n".join(entries))
+        size -= 2
+        parts.append(month_header + "\n\n".join(entries))
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n\n---\n\n".join(parts) + "\n")
+    document = (separator.join(parts) + "\n").encode("utf-8")
+    out.write_bytes(document)
+    if split_index:
+        index = {"sha256": hashlib.sha256(document).hexdigest(), "spans": spans}
+        out.with_suffix(out.suffix + ".split.json").write_text(json.dumps(index) + "\n")
     print(f"Готово: {len(commits)} коммитов -> {out}", file=sys.stderr)
 
 

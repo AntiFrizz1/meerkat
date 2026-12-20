@@ -1,9 +1,11 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from git_fixture_env import git_fixture_env
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +14,7 @@ LINKS = SCRIPTS / "get_release_links.sh"
 CHANGELOG = SCRIPTS / "get_release_changelog.sh"
 NOTES = SCRIPTS / "release_notes.py"
 COMMIT_LOG = SCRIPTS / "get_commit_changelog.py"
+BOOST_LOG = SCRIPTS / "get_boost_changelog.py"
 SPLITTER = ROOT / ".qwen/skills/upgrade-analysis/scripts/split_commits.py"
 REPO = "example/project"
 WEB = f"https://github.com/{REPO}/releases"
@@ -48,7 +51,7 @@ class ChangelogTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
-        self.env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        self.env = {**git_fixture_env(), "PYTHONDONTWRITEBYTECODE": "1"}
         for name in ("MODE", "LOCAL_PAGE1", "CACHE", "REFRESH", "GIT_CONFIG_COUNT"):
             self.env.pop(name, None)
 
@@ -294,6 +297,93 @@ Body
         result = self.cli(COMMIT_LOG, REPO, base, out)
         self.assertIn("использую сохранённую ветку main", result.stderr)
         self.assertIn("### Main first", out.read_text())
+
+    def test_commit_log_uses_unverified_local_head_offline_without_saving_it_as_default(self):
+        remote, base = self.local_repo()
+        clone = self.tmp / "cache/example_project.commits.git"
+        clone.parent.mkdir()
+        self.cli("git", "clone", "--bare", "--single-branch", "--branch", "dev", remote, clone)
+        remote.rename(self.tmp / "offline-upstream")
+        out = self.tmp / "notes.md"
+        result = self.cli(COMMIT_LOG, REPO, base, out)
+        self.assertIn("использую сохранённую ветку dev", result.stderr)
+        self.assertIn("### Dev only", out.read_text())
+        config = self.cli("git", "-C", clone, "config", "--get", "meerkat.defaultBranch", check=False)
+        self.assertEqual(config.returncode, 1)
+
+    def test_commit_log_recovers_if_fetch_fails_after_origin_branch_was_resolved(self):
+        remote, base = self.local_repo()
+        clone = self.tmp / "cache/example_project.commits.git"
+        clone.parent.mkdir()
+        self.cli("git", "clone", "--bare", "--single-branch", "--branch", "dev", remote, clone)
+        git_wrapper = self.tmp / "git"
+        git_wrapper.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            "if sys.argv[1:3] == ['fetch', 'origin']:\n"
+            "    sys.exit('fetch unavailable')\n"
+            "os.execv(os.environ['FIXTURE_REAL_GIT'], sys.argv)\n"
+        )
+        git_wrapper.chmod(0o755)
+        env = {**self.env, "FIXTURE_REAL_GIT": shutil.which("git"),
+               "PATH": f"{self.tmp}{os.pathsep}{self.env['PATH']}"}
+        out = self.tmp / "notes.md"
+        result = self.cli(COMMIT_LOG, REPO, base, out, env=env)
+        self.assertIn("использую сохранённую ветку dev", result.stderr)
+        self.assertIn("### Dev only", out.read_text())
+        config = self.cli("git", "-C", clone, "config", "--get", "meerkat.defaultBranch", check=False)
+        self.assertEqual(config.returncode, 1)
+
+    def test_indexed_split_preserves_commit_bodies_with_month_and_fence_syntax(self):
+        remote, base = self.local_repo()
+        self.cli("git", "commit", "--allow-empty", "-m", "Indented",
+                 "-m", "    ```\n    literal fence", cwd=remote)
+        self.cli("git", "commit", "--allow-empty", "-m", "Month in body",
+                 "-m", "~~~\n```\n~~~\n## 2025-12\n\nТекст после заголовка.", cwd=remote)
+        out = self.tmp / "notes.md"
+        self.cli(COMMIT_LOG, REPO, base, out, "--split-index")
+        index = out.with_suffix(".md.split.json")
+        self.cli(sys.executable, SPLITTER, out, "--index", index, "--chunk-size", "1")
+        chunks = sorted(self.tmp.glob("notes_part*.md"))
+        self.assertEqual(len(chunks), 3)
+        combined = "\n".join(chunk.read_text() for chunk in chunks)
+        self.assertIn("Текст после заголовка.", combined)
+        self.assertIn("    ```\n    literal fence", combined)
+        for title in ("Main first", "Indented", "Month in body"):
+            self.assertEqual(combined.count(f"### {title}"), 1)
+        out.write_text(out.read_text() + "\n")
+        result = self.cli(sys.executable, SPLITTER, out, "--index", index, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("индекс не соответствует", result.stderr)
+
+    def test_legacy_split_keeps_indented_code_and_month_like_body_lines(self):
+        out = self.tmp / "legacy.md"
+        out.write_text("# Notes\n\nКоммитов: 2.\n\n---\n\n## 2025-12\n\n### First\n"
+                       "\n    ```\n    literal\n\n## 2025-11\n\nKeep this.\n\n"
+                       "### Second\n\nLast message.\n")
+        self.cli(sys.executable, SPLITTER, out, "--chunk-size", "1")
+        chunks = sorted(self.tmp.glob("legacy_part*.md"))
+        self.assertEqual(len(chunks), 2)
+        self.assertIn("## 2025-11\n\nKeep this.", chunks[0].read_text())
+        self.assertIn("### Second", chunks[1].read_text())
+
+    def test_boost_index_skips_malformed_version_links(self):
+        # Feed the production main() an index with two valid releases and a broken URL.
+        code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv.pop(1)).parent))
+import get_boost_changelog as boost
+pages = iter(['<a href="/releases/1.2.0/"></a><a href="/releases/1.2./"></a>'
+              '<a href="/releases/1.2.1/"></a>'] +
+             ['<div class="markdown-content">Release notes</div>'] * 2)
+boost.fetch = lambda _url: next(pages)
+boost.main()
+"""
+        out = self.tmp / "boost.md"
+        self.cli(sys.executable, "-c", code, BOOST_LOG, "1.2.0", out)
+        self.assertIn("## 1.2.0\n", out.read_text())
+        self.assertIn("## 1.2.1\n", out.read_text())
+        self.assertNotIn("/releases/1.2./", out.read_text())
 
 
 if __name__ == "__main__":

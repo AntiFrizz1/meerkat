@@ -84,7 +84,8 @@ def main():
         index = fetch(BASE + "/releases/latest/")
     except Exception as e:
         sys.exit(f"Ошибка: не удалось загрузить список версий с boost.org: {e}")
-    versions = sorted(set(re.findall(r'href="/releases/(\d[\d.]*)/"', index)), key=rn.vkey)
+    versions = sorted(set(re.findall(r'href="/releases/([0-9]+(?:\.[0-9]+)*)/"', index)),
+                      key=rn.vkey)
     if not versions:
         sys.exit("Ошибка: не удалось извлечь список версий со страницы boost.org")
 

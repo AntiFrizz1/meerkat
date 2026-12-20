@@ -233,28 +233,34 @@ def html_to_md(body_html):
     return p.result()
 
 
-def demote_headings(body, top=3):
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HEADING_RE = re.compile(r"^( {0,3})(#{1,6})(?=[ \t]|$)")
+
+
+def demote_headings(body, top=3, *, close_fence=False):
     # Сдвиг относительно минимального заголовка тела: верхний уровень тела
     # всегда становится top (вложен под родительскую секцию), но не глубже h6.
     lines = body.split("\n")
-    fence, min_level = False, 7
-    for line in lines:
-        if line.lstrip().startswith("```"):
-            fence = not fence
-        elif not fence:
-            m = re.match(r"^(#{1,6}) ", line)
-            if m:
-                min_level = min(min_level, len(m.group(1)))
+    fence, min_level = "", 7
+    headings = {}
+    for i, line in enumerate(lines):
+        if marker := FENCE_RE.match(line):
+            ticks, info = marker.groups()
+            if fence and ticks.startswith(fence) and not info.strip():
+                fence = ""
+            elif not fence and (ticks[0] == "~" or "`" not in info):
+                fence = ticks
+            continue
+        if not fence and (heading := HEADING_RE.match(line)):
+            min_level = min(min_level, len(heading[2]))
+            headings[i] = heading
     shift = max(0, top - min_level)
-    out, fence = [], False
-    for line in lines:
-        if line.lstrip().startswith("```"):
-            fence = not fence
-        elif not fence and shift:
-            line = re.sub(r"^(#{1,6}) ",
-                          lambda m: "#" * min(6, len(m.group(1)) + shift) + " ", line)
-        out.append(line)
-    return "\n".join(out)
+    if shift:
+        for i, heading in headings.items():
+            lines[i] = heading[1] + "#" * min(6, len(heading[2]) + shift) + lines[i][heading.end():]
+    if fence and close_fence:
+        lines.append(fence)
+    return "\n".join(lines)
 
 
 VERSION_RE = re.compile(

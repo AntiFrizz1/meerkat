@@ -8,11 +8,11 @@
 # скиллов на этой машине.
 #
 # Использование:
-#   scripts/publish_skills.sh            # зеркало + симлинки в ~/.qwen (Qwen Code)
+#   scripts/publish_skills.sh            # все скиллы, симлинки в ~/.qwen (Qwen Code)
 #   scripts/publish_skills.sh --check    # только показать рассинхрон (exit 1)
 #   scripts/publish_skills.sh --claude   # плюс симлинки в ~/.claude/skills
 #   scripts/publish_skills.sh --all      # симлинки во все харнесы (qwen + claude)
-#   scripts/publish_skills.sh --skills "a b"   # список скиллов (по умолчанию оба)
+#   scripts/publish_skills.sh --skills "a b"   # только выбранные скиллы
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,7 +22,12 @@ QWEN_DIR="$HOME/.qwen/skills"
 CLAUDE_DIR="$HOME/.claude/skills"
 
 CHECK=0
-SKILLS=(site-changelog upgrade-analysis)
+SKILLS=()
+for skill_dir in "$SRC_ROOT"/*; do
+  if [[ -f "$skill_dir/SKILL.md" ]]; then
+    SKILLS+=("${skill_dir##*/}")
+  fi
+done
 # Целевые харнес-директории для симлинков. По умолчанию — только Qwen Code.
 LINK_DIRS=("$QWEN_DIR")
 ALL_HARNESSES=("$QWEN_DIR" "$CLAUDE_DIR")   # сюда же добавляй новые харнесы
