@@ -1,0 +1,15 @@
+# Кэши тел релизов (пересоздаются скриптами; REFRESH=1 обновляет)
+cache/
+*_releases_cache.json
+
+# Сгенерированные результаты прогонов (ссылки и changelog)
+output/
+
+# Сессионные временные файлы Qwen Code
+.qwen/tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
