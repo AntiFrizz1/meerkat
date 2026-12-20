@@ -14,15 +14,24 @@ import sys
 from pathlib import Path
 
 META_RE = re.compile(r"^\[([0-9a-f]+)\]\((\S+)\) — (.*), (\d{4}-\d{2}-\d{2})\s*$")
+MONTH_RE = re.compile(r"^## [0-9]{4}-[0-9]{2}\s*$")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 
 def split_blocks(text):
-    header, blocks, cur, fence = [], [], None, False
+    header, blocks, cur, fence = [], [], None, ""
     for line in text.split("\n"):
-        is_fence = line.lstrip().startswith("```")
-        if is_fence:
-            fence = not fence
-        if not fence and not is_fence and line.startswith("### "):
+        if not fence and MONTH_RE.fullmatch(line):
+            previous = header if cur is None else cur
+            while previous and not previous[-1].strip():
+                previous.pop()
+            if previous and previous[-1] == "---":
+                previous.pop()
+            if cur is not None:
+                blocks.append(cur)
+                cur = None
+            continue
+        if not fence and line.startswith("### "):
             if cur is not None:
                 blocks.append(cur)
             cur = [line]
@@ -30,6 +39,13 @@ def split_blocks(text):
             cur.append(line)
         else:
             header.append(line)
+        marker = FENCE_RE.match(line)
+        if marker:
+            ticks, info = marker.groups()
+            if not fence and (ticks[0] == "~" or "`" not in info):
+                fence = ticks
+            elif fence and ticks.startswith(fence) and not info.strip():
+                fence = ""
     if cur is not None:
         blocks.append(cur)
     return header, blocks
@@ -66,7 +82,7 @@ def main():
         metas = [block_meta(b) for b in part]
         first_sha, first_date = metas[0]
         last_sha, last_date = metas[-1]
-        body = "\n".join("\n".join(b).rstrip() for b in part)
+        body = "\n\n".join("\n".join(b).rstrip() for b in part)
         head = (f"# {title} — часть {i}/{len(parts)}\n\n"
                 f"Коммитов в части: {len(part)}. Диапазон части: {first_sha} … {last_sha} "
                 f"(даты {first_date} … {last_date}).\n"

@@ -48,7 +48,7 @@ transform_sh() {  # shell-пример: путь к конвертеру ../html
 # Конвертер переименовывается: scripts/release_notes.py -> .../html2md.py.
 PAIRS=(
   "scripts/release_notes.py|.qwen/skills/site-changelog/scripts/html2md.py|"
-  "scripts/get_release_links.sh|examples/get_release_links.sh|"
+  "scripts/get_release_links.sh|examples/get_release_links.sh|sh"
   "scripts/get_boost_changelog.py|examples/get_boost_changelog.py|py"
   "scripts/get_commit_changelog.py|examples/get_commit_changelog.py|py"
   "scripts/get_release_changelog.sh|examples/get_release_changelog.sh|sh"

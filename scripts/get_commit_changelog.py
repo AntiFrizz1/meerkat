@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_notes as rn
 
 GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+DEFAULT_BRANCH_CONFIG = "meerkat.defaultBranch"
 
 
 def git(*args, cwd=None, check=True):
@@ -51,6 +52,26 @@ def git_retry(*args, cwd=None, attempts=3):
                 print(f"Повтор {i + 2}/{attempts}: git {args[0]} ({e})", file=sys.stderr)
                 time.sleep(2 * (i + 1))
     raise last
+
+
+def remote_default_branch(clone):
+    try:
+        refs = git_retry("ls-remote", "--symref", "origin", "HEAD", cwd=clone).stdout
+        prefix = "ref: refs/heads/"
+        for line in refs.splitlines():
+            ref, _, name = line.partition("\t")
+            if name == "HEAD" and ref.startswith(prefix):
+                return ref.removeprefix(prefix), True
+        raise RuntimeError("HEAD origin не указывает на ветку")
+    except RuntimeError as e:
+        cached = git("config", "--local", "--get", DEFAULT_BRANCH_CONFIG,
+                     cwd=clone, check=False).stdout.strip()
+        if not cached:
+            sys.exit(f"Ошибка: не удалось определить ветку origin по умолчанию ({e}); "
+                     f"укажите --branch для работы с имеющимся клоном {clone}")
+        print(f"Внимание: не удалось определить ветку origin по умолчанию ({e}); "
+              f"использую сохранённую ветку {cached}", file=sys.stderr)
+        return cached, False
 
 
 def usage():
@@ -112,13 +133,14 @@ def main():
 
     if clone.exists():
         print(f"Клон: {clone} (обновляю git fetch)", file=sys.stderr)
-        try:
-            if branch:
+        online = True
+        if not branch:
+            branch, online = remote_default_branch(clone)
+        if online:
+            try:
                 git_retry("fetch", "origin", f"+refs/heads/{branch}:refs/heads/{branch}", cwd=clone)
-            else:
-                git_retry("fetch", "origin", cwd=clone)
-        except RuntimeError as e:
-            print(f"Внимание: fetch не удался ({e}); работаю на существующем клоне", file=sys.stderr)
+            except RuntimeError as e:
+                print(f"Внимание: fetch не удался ({e}); работаю на существующем клоне", file=sys.stderr)
     else:
         print(f"Клон: {url} -> {clone} (без файлов, только коммиты)", file=sys.stderr)
         clone.parent.mkdir(parents=True, exist_ok=True)
@@ -129,12 +151,16 @@ def main():
             git_retry(*cmd, url, str(clone))
         except RuntimeError as e:
             sys.exit(f"Ошибка: не удалось клонировать {url}: {e}")
+        if not branch:
+            branch = git("symbolic-ref", "--short", "HEAD", cwd=clone).stdout.strip()
 
-    if not branch:
-        branch = git("symbolic-ref", "--short", "HEAD", cwd=clone).stdout.strip()
-    if git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}",
+    branch_ref = f"refs/heads/{branch}"
+    if git("rev-parse", "--verify", "--quiet", branch_ref,
            cwd=clone, check=False).returncode != 0:
         sys.exit(f"Ошибка: ветка {branch} не найдена в клоне {clone}")
+    if not opts["--branch"]:
+        git("config", "--local", DEFAULT_BRANCH_CONFIG, branch, cwd=clone)
+        git("symbolic-ref", "HEAD", branch_ref, cwd=clone)
 
     r = git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}", cwd=clone, check=False)
     if r.returncode != 0:
@@ -149,7 +175,7 @@ def main():
             sys.exit(f"Ошибка: конечная ревизия {end_rev} не найдена в {repo}")
         end_sha = r.stdout.strip()
         end_short = git("rev-parse", "--short", end_sha, cwd=clone).stdout.strip()
-    tip = end_sha or branch
+    tip = end_sha or branch_ref
     tip_label = end_short or branch
 
     if git("merge-base", "--is-ancestor", base_sha, tip, cwd=clone, check=False).returncode != 0:
