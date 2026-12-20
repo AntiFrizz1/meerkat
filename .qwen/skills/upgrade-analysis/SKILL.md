@@ -9,7 +9,7 @@ Workflow: **parent does read-only recon → launches background subagent(s) with
 
 Two modes:
 - **Single agent** — releases-based ranges, site notes, or commit ranges ≤ 50 commits: one subagent collects and analyzes end-to-end (`templates/prompt-template.md`).
-- **Parallel chunk mode** — commit ranges > 50 commits: the parent collects once, splits the changelog into 50-commit parts, launches one subagent per part in parallel, then merges the partial reports into the final verdict (section 3).
+- **Parallel chunk mode** — commit ranges > 50 commits: the parent collects once, splits the changelog into 50-commit parts, launches one subagent per part in parallel, then merges the partial reports into the final verdict (section 4).
 
 Everything the skill needs is bundled:
 - `templates/prompt-template.md` — full end-to-end ТЗ for the single-agent mode;
@@ -27,28 +27,40 @@ Collection scripts come from the `site-changelog` skill / meerkat `scripts/` (re
 - Verify the starting point exists (release list / `git rev-parse --verify <rev>^{commit}` in the cached clone).
 - Determine the actual latest (top of a fresh release list / branch HEAD hash+date) and the range size (number of releases/commits). These facts go into the prompt so the subagent can sanity-check its own collection.
 - Check caches (release-bodies JSON, bare commit clone) — the subagent can work offline if the network fails.
-- **Choose the mode by range size**: commit range > 50 → parallel chunk mode (section 3); otherwise single agent. For very large ranges (thousands of commits) consider a larger chunk size to keep the agent count sane (e.g. ≤ ~8 agents); 50 is the default.
+- **Choose the mode by range size**: commit range > 50 → parallel chunk mode (section 4); otherwise single agent. For very large ranges (thousands of commits) consider a larger chunk size to keep the agent count sane (e.g. ≤ ~8 agents); 50 is the default.
 - Do NOT analyze the changes yourself — that duplicates the subagents' work. Collection: in single-agent mode the subagent runs the collection script; in parallel mode the parent runs it once and splits the result (collection is not analysis).
 
-## 2. Launch
+## 2. Hermetic run scope
+
+An unconstrained agent roams the machine, finds artifacts from other sessions (a finished report from another pin, an unrelated repo clone) and silently adopts them instead of doing the analysis — a foreign or stale verdict contaminates the result. Constrain every run with a scope block in the prompt. This is portable across harnesses (pi, codex, claude, qwen): it lives in the task text, not in harness-specific config.
+
+- **Run dir = an isolated fresh directory OUTSIDE the project tree, and it is the agent's cwd.** The parent creates it via `mktemp -d` (e.g. `<tmp>/run-<slug>-<from-short>-<UTC YYYYMMDDTHHMM>/`) and puts every artifact of this run there — collected changelog, part files, part reports, final report. The first command in every ТЗ is `cd "$RUN_DIR"`. Because the cwd is this clean dir, the project's `output/` (with past reports) is not under the agent's feet — it cannot stumble on stale reports by listing the current folder. Recommended for every run; mandatory for parallel/long runs.
+- **Allowed paths, listed explicitly and absolutely in the prompt:** the run dir (read/write, = cwd); the cache dir `{{CACHE_DIR}}` (absolute, chosen by the parent — may point at an existing/shared cache to avoid re-downloading; only that dir is in scope, not its whole project); the exact collection scripts under `scripts/` by absolute path (run only). The project tree as a whole — including `output/` with other runs' reports — is OUT of scope: no listing it, no reading its reports.
+- **Scope block wording (both templates):** read and write only the listed paths; do not search the filesystem (`find`/`glob`/`ls` beyond the listed paths, no home-directory browsing); a file not listed does not exist for this task even if it looks relevant; never adopt another run's report or another repo copy as a finding — the only source of truth is the input files given in this prompt.
+- **Self-audit:** if a file outside the list seems necessary, stop and report the blocker to the parent — do not read it silently.
+- **Absolute paths everywhere** in the prompt; relative paths provoke "where does this resolve?" exploration.
+
+These are prompt-level guardrails, not a sandbox — they keep honest agents deterministic and stop curious ones from contaminating findings; a hard filesystem boundary is a harness/OS concern outside this skill. Portability: the collection scripts must exist in the project; in a foreign project the parent copies them in first (as `site-changelog` bundles its own).
+
+## 3. Launch
 
 - Agent tool: `subagent_type: general-purpose`, `run_in_background: true`, short description (3–5 words). Regular subagents inherit the session model; there is no model override.
-- Prompt: fill `templates/prompt-template.md` (single agent) or `templates/partial-analysis-prompt.md` (one chunk). Russian base — adapt to the user's language. A fresh subagent sees none of the conversation, so the prompt must be self-contained: goal and the user's current version/commit, absolute working directory, exact collection command or chunk-file path, cache facts, analysis scope, grouping categories, mandatory criteria, evidence rules, boundaries, report path, response format.
+- Prompt: fill `templates/prompt-template.md` (single agent) or `templates/partial-analysis-prompt.md` (one chunk). Russian base — adapt to the user's language. A fresh subagent sees none of the conversation, so the prompt must be self-contained: goal and the user's current version/commit, absolute run dir and working directory, exact collection command or chunk-file path, cache facts, analysis scope, grouping categories, mandatory criteria, evidence rules, the section-2 scope block (allowed paths, no filesystem search, self-audit), report path, response format.
 - Parallel launches go in **one message with multiple Agent tool calls**; give concurrent agents **disjoint write scopes** (each writes only its own part report).
 - Show the filled ТЗ to the user before launching when they asked to agree on it first; otherwise a one-paragraph summary of what was launched is enough.
 
-## 3. Parallel chunk mode (commit ranges > 50)
+## 4. Parallel chunk mode (commit ranges > 50)
 
-Parent-owned steps (collection and synthesis are never delegated):
+Parent-owned steps (collection and synthesis are never delegated). `RUN_DIR` = the absolute run dir of section 2:
 
-1. **Collect once**: run `scripts/get_commit_changelog.py <repo> <base-rev> --output-dir output --cache-dir cache` (clone/fetch + full changelog with full commit messages). Record HEAD hash+date and the commit count.
-2. **Split**: `python3 <skill>/scripts/split_commits.py output/<slug>_commits_from_<short>.md --chunk-size 50 --out-dir output` → `..._partNN.md` files + a manifest (part path, commit count, first/last hash and date). The splitter is fence-aware and splits only on top-level `### ` commit blocks; month headers are dropped (each commit keeps its own date).
-3. **Launch N agents in one message**, one per part, each with `templates/partial-analysis-prompt.md` filled: its part file, the overall range context (repo, base, HEAD, total count, part i/N), and a **unique** partial-report path `output/<slug>_analysis_partNN.md`. Chunk agents do not collect, do not fetch, do not check advisories, and do not give an overall verdict — they analyze their 50 commits and flag findings by category.
+1. **Create the isolated run dir and collect once**: `RUN_DIR=$(mktemp -d)/run-<slug>-<from-short>-<UTC>` (outside the project); pick `CACHE_DIR` (reuse an existing/shared cache to avoid re-downloading, or a fresh one), then `scripts/get_commit_changelog.py <repo> <base-rev> --output-dir "$RUN_DIR" --cache-dir "$CACHE_DIR"` (clone/fetch + full changelog with full commit messages). Record HEAD hash+date and the commit count.
+2. **Split**: `python3 <skill>/scripts/split_commits.py <RUN_DIR>/<slug>_commits_from_<short>.md --chunk-size 50 --out-dir <RUN_DIR>` → `..._partNN.md` files + a manifest (part path, commit count, first/last hash and date). The splitter is fence-aware and splits only on top-level `### ` commit blocks; month headers are dropped (each commit keeps its own date).
+3. **Launch N agents in one message**, one per part, each with `templates/partial-analysis-prompt.md` filled: its part file, the overall range context (repo, base, HEAD, total count, part i/N), and a **unique** partial-report path `<RUN_DIR>/<slug>_analysis_partNN.md`. Chunk agents do not collect, do not fetch, do not check advisories, and do not give an overall verdict — they analyze their 50 commits and flag findings by category.
 4. **Wait for ALL completion notifications.** Don't synthesize from a subset; don't relaunch agents whose notification hasn't arrived (check `list_agents`).
-5. **Synthesize the final report yourself**: read all partial reports, merge categories, **deduplicate across chunk boundaries** (a PR's merge commit and its individual commits can land in different parts — treat them as one change), build the criteria table and the for/against lists, and give the verdict. Do the shared external checks once yourself: Security Advisories HTML, branch/backport existence, release recency. Write `output/<slug>_upgrade_analysis_from_<short>.md`.
-6. **Verify, then relay** (section 6) — spot-check hashes, subjects and numbers against the full changelog before passing claims on.
+5. **Synthesize the final report yourself**: read all partial reports, merge categories, **deduplicate across chunk boundaries** (a PR's merge commit and its individual commits can land in different parts — treat them as one change), build the criteria table and the for/against lists, and give the verdict. Do the shared external checks once yourself: Security Advisories HTML, branch/backport existence, release recency. Write `<RUN_DIR>/<slug>_upgrade_analysis_from_<short>.md`.
+6. **Verify, then relay** (section 7) — spot-check hashes, subjects and numbers against the full changelog before passing claims on.
 
-## 4. Mandatory evaluation criteria (always in the ТЗ)
+## 5. Mandatory evaluation criteria (always in the ТЗ)
 
 - **Serious security fixes** (CVE/GHSA, memory safety, UB): is the user's version inside the affected range, do backports to their branch exist?
 - **Significant performance improvements** — with numbers from the notes when available.
@@ -58,14 +70,14 @@ Parent-owned steps (collection and synthesis are never delegated):
 
 Verdict: upgrade / don't upgrade / upgrade with caveats. Two lists — reasons «for» and «against» — each tied to a concrete change with its version/commit hash. Absent data is stated explicitly, never invented. Grouping categories: security; performance; bug fixes; new features/API; breaking changes & compatibility; dependencies & build; misc (docs/tests/CI). Adapt to content; don't invent empty groups. For commit-based changelogs, merge commits give the PR/feature level and individual commits the detail — use both; subsystem subgroups (e.g. io_queue, http, tls) help for large frameworks.
 
-## 5. While the subagents run
+## 6. While the subagents run
 
 - Don't read/tail their transcripts mid-flight (tool noise pollutes the parent context); don't predict their results; don't relaunch because no notification arrived yet.
 - Status: `list_agents`; redirect/query: `send_message` with the task_id.
-- The user can watch live: `tail -f` the transcript JSONL (path returned at launch) or `ls output/` for artifacts (changelog appears first, part reports next, final report last).
+- The user can watch live: `tail -f` the transcript JSONL (path returned at launch) or `ls <RUN_DIR>/` for artifacts (changelog appears first, part reports next, final report last).
 - Between notifications do non-overlapping work or wait; never start synthesizing until every part has reported.
 
-## 6. After completion: verify, then relay
+## 7. After completion: verify, then relay
 
 Treat the agent's output as evidence, not truth. Before relaying:
 - grep the collected changelog for the cited fixes and performance numbers;
